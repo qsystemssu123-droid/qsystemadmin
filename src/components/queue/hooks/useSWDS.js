@@ -1,5 +1,5 @@
-
 import { useEffect, useState, useRef } from "react";
+
 import emailjs from "@emailjs/browser";
 
 import {
@@ -54,10 +54,6 @@ const getServiceTaskIds = (appointment) => {
     ),
   ];
 };
-
-/*
- * STAFF ASSIGNMENT CHECKS
- */
 
 const normalizeStaffValue = (value) =>
   typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -168,38 +164,9 @@ const isAssignedToCurrentStaff = (item, staff) => {
   );
 
   if (assignedServices.length > 0) {
-    if (
-      assignedServices.length !==
-        services.filter(
-          (service) =>
-            service &&
-            typeof service === "object" &&
-            service.serviceTaskId
-        ).length &&
-      services.some(
-        (service) =>
-          service &&
-          typeof service === "object" &&
-          service.serviceTaskId &&
-          !getStaffAssignmentValues(service).hasAssignment
-      )
-    ) {
-      return false;
-    }
-
-    if (
-      !assignedServices.every((service) =>
-        isAssignmentForStaff(service, staff)
-      )
-    ) {
-      return false;
-    }
-
-    if (parentAssignment.hasAssignment) {
-      return isAssignmentForStaff(item, staff);
-    }
-
-    return true;
+    return assignedServices.some((service) =>
+      isAssignmentForStaff(service, staff)
+    );
   }
 
   if (parentAssignment.hasAssignment) {
@@ -216,31 +183,11 @@ const assertStaffOwnsAppointment = (item, staff) => {
 
   if (!isAssignedToCurrentStaff(item, staff)) {
     throw new Error(
-      "You are not authorized to manage this appointment because the appointment or one of its services is not assigned to your account."
+      "You are not authorized to manage this appointment because none of its services is assigned to your account."
     );
   }
 };
 
-/*
- * STAFF-SPECIFIC QUEUE DOCUMENTS
- *
- * Each SWDS staff member has an independent public queue and counter.
- *
- * Example:
- * Staff UID: ZV3oQjx0sEUXxSgoTPasttBR8mj2
- *
- * Queue document:
- * queues/SWDS_ZV3oQjx0sEUXxSgoTPasttBR8mj2
- *
- * Counter document:
- * queue-counters/SWDS_ZV3oQjx0sEUXxSgoTPasttBR8mj2
- *
- * Queue code:
- * SG-8MJ2
- *
- * Queue number:
- * SWDS-SG-8MJ2-001
- */
 const getStaffQueueContext = (staff) => {
   if (!staff?.uid) {
     throw new Error(
@@ -761,12 +708,6 @@ const isTicketForCurrentHour = (item, dateKey, hour) =>
   isTicketForDay(item, dateKey) &&
   getAppointmentQueueHour(item) === Number(hour);
 
-/*
- * BUILDS A COMPLETE PUBLIC TICKET.
- *
- * The public ticket now includes the staff queue metadata and linked
- * service information used by the per-staff queue documents.
- */
 const publicTicket = (
   item,
   status,
@@ -846,15 +787,6 @@ const readTickets = (data) =>
 const withoutTicket = (tickets, appointmentId) =>
   tickets.filter((ticket) => ticket.appointmentId !== appointmentId);
 
-/*
- * VALIDATES THE PUBLIC NOW-SERVING VALUE.
- *
- * A nowServing value is valid only when a matching public ticket exists
- * and that ticket is actually marked as serving.
- *
- * This prevents an old value from remaining active when the actual
- * staff-specific public queue no longer contains a serving ticket.
- */
 const getValidNowServing = (publicData, tickets = readTickets(publicData)) => {
   const nowServing = String(publicData?.nowServing || "").trim();
 
@@ -910,15 +842,6 @@ const getTimestamp = (item) => {
   return 0;
 };
 
-/*
- * MATCHES A PUBLIC QUEUE TO THE APPOINTMENT'S ORIGINAL QUEUE SLOT.
- *
- * Each staff member now has a separate queue document, so this function
- * compares the original date and hour inside that staff-specific queue.
- *
- * Do not compare against the current clock here. An appointment can
- * finish after its queue hour has changed.
- */
 const isSameAppointmentQueue = (publicData, appointmentData) => {
   const appointmentDate = getAppointmentQueueDate(appointmentData);
   const appointmentHour = getAppointmentQueueHour(appointmentData);
@@ -931,9 +854,6 @@ const isSameAppointmentQueue = (publicData, appointmentData) => {
   );
 };
 
-/*
- * FETCH CHILD SERVICE REFERENCES BEFORE THE TRANSACTION.
- */
 const getLinkedServiceTaskQueryRefs = async (appointmentId) => {
   if (typeof appointmentId !== "string" || !appointmentId.trim()) {
     throw new Error("Invalid appointment ID.");
@@ -974,9 +894,6 @@ const getLinkedServiceTaskQueryRefs = async (appointmentId) => {
   return [...taskRefs.values()];
 };
 
-/*
- * FINDS EVERY CHILD SERVICE DOCUMENT CONNECTED TO THIS APPOINTMENT.
- */
 const getLinkedServiceTaskSnapshots = async (
   transaction,
   appointmentData,
@@ -1072,18 +989,20 @@ const getLinkedServiceTaskSnapshots = async (
       throw new Error(`Service task "${id}" does not belong to SWDS.`);
     }
 
-    if (!isAssignmentForStaff(data, staff)) {
-      throw new Error(
-        `You are not authorized to manage service task "${id}" because it is assigned to another staff member or has no valid staff assignment.`
-      );
-    }
-
     const taskStatus = getStatus(data);
 
     if (!allowedStatuses.includes(taskStatus)) {
-      throw new Error(
-        `Service task "${id}" cannot be updated because its current status is "${taskStatus}".`
-      );
+      if (isAssignmentForStaff(data, staff)) {
+        throw new Error(
+          `Service task "${id}" cannot be updated because its current status is "${taskStatus}".`
+        );
+      }
+
+      return;
+    }
+
+    if (!isAssignmentForStaff(data, staff)) {
+      return;
     }
 
     serviceTasks.push({ id, ref, data });
@@ -1110,12 +1029,15 @@ const getLinkedServiceTaskSnapshots = async (
     );
   }
 
+  if (!serviceTasks.length) {
+    throw new Error(
+      "No active service tasks assigned to your staff account were found for this appointment."
+    );
+  }
+
   return serviceTasks;
 };
 
-/*
- * BUILDS THE PARENT APPOINTMENT SYNCHRONIZATION DATA.
- */
 const buildParentServiceSyncData = (
   appointmentData,
   serviceTasks,
@@ -1151,10 +1073,7 @@ const buildParentServiceSyncData = (
       };
     }
 
-    return {
-      ...service,
-      ...embeddedUpdates,
-    };
+    return service;
   });
 
   const taskCount = serviceTasks.length;
@@ -1173,9 +1092,6 @@ const buildParentServiceSyncData = (
   };
 };
 
-/*
- * UPDATES EVERY LINKED CHILD TASK AND THE PARENT'S EMBEDDED SERVICES.
- */
 const synchronizeServiceTaskWrites = (
   transaction,
   appointmentRef,
@@ -1321,17 +1237,6 @@ export default function useSWDS({
         !isAheadOfTimeAppointment(item, currentDateTime)
     ) || null;
 
-  /*
-   * IMPORTANT FIX:
-   *
-   * Only check appointments assigned to the currently logged-in staff.
-   *
-   * Previously, this checked allOfficeAppointments. That meant an
-   * appointment being served by Staff A blocked Staff B as well.
-   *
-   * officeAppointments is already filtered using the current staff's
-   * assignment, so each staff member now has an independent serving lock.
-   */
   const officeHasCurrentlyServingAppointment = officeAppointments.some(
     (item) =>
       isServing(item) &&
@@ -1376,7 +1281,7 @@ export default function useSWDS({
 
     if (!isAssignedToCurrentStaff(item, staff)) {
       setActionError(
-        "You cannot accept this appointment because it or one of its services is assigned to another staff member."
+        "You cannot accept this appointment because none of its services is assigned to your account."
       );
       return;
     }
@@ -1454,10 +1359,6 @@ export default function useSWDS({
               ? Number(counterData.lastNumber || 0)
               : 0;
 
-          /*
-           * Only count appointments assigned to this staff member.
-           * Queue numbers are independent for every SWDS staff queue.
-           */
           const highestCurrentHour = Math.max(
             0,
             ...appointmentsRef.current
@@ -1516,10 +1417,6 @@ export default function useSWDS({
             ? readTickets(publicData)
             : [];
 
-          /*
-           * Preserve nowServing only if it matches a ticket that is
-           * genuinely marked as serving.
-           */
           const validNowServing = sameHourPublicQueue
             ? getValidNowServing(publicData, tickets)
             : "";
@@ -1620,10 +1517,6 @@ export default function useSWDS({
   const handleStartServing = async (item) => {
     if (processingId) return;
 
-    /*
-     * This restriction now checks only the current staff member's
-     * serving appointment, not appointments belonging to other staff.
-     */
     if (officeHasCurrentlyServingAppointment) {
       setActionError(
         "Please complete the currently serving appointment first."
@@ -1640,7 +1533,7 @@ export default function useSWDS({
 
     if (!isAssignedToCurrentStaff(item, staff)) {
       setActionError(
-        "You cannot serve this appointment because it or one of its services is assigned to another staff member."
+        "You cannot serve this appointment because none of its services is assigned to your account."
       );
       return;
     }
@@ -1734,10 +1627,6 @@ export default function useSWDS({
           ? readTickets(publicData)
           : [];
 
-        /*
-         * Do not block serving because of a stale nowServing value.
-         * Only a matching ticket with an active serving status counts.
-         */
         const validNowServing = sameHourPublicQueue
           ? getValidNowServing(publicData, tickets)
           : "";
@@ -1812,17 +1701,6 @@ export default function useSWDS({
     }
   };
 
-  /*
-   * COMPLETION WORKFLOW
-   *
-   * The public queue is cleaned using the completed appointment's
-   * saved queueDate, queueHour, and queueNumber.
-   *
-   * It no longer compares the queue against the current clock.
-   * This prevents an old hourly queue from keeping a stale nowServing.
-   *
-   * The cleanup now targets the current staff member's queue document.
-   */
   const handleCompleteAppointment = async (item) => {
     if (processingId) return;
 
@@ -1835,7 +1713,7 @@ export default function useSWDS({
 
     if (!isAssignedToCurrentStaff(item, staff)) {
       setActionError(
-        "You cannot complete this appointment because it or one of its services is assigned to another staff member."
+        "You cannot complete this appointment because none of its services is assigned to your account."
       );
       return;
     }
@@ -1851,14 +1729,6 @@ export default function useSWDS({
       const queriedServiceTaskRefs =
         await getLinkedServiceTaskQueryRefs(item.id);
 
-      /*
-       * COMPLETE THE PARENT APPOINTMENT AND ALL LINKED CHILD TASKS
-       * IN ONE TRANSACTION.
-       *
-       * Do not call completeAppointment(item.id) here.
-       * That callback performs a separate completion write and can
-       * trigger Firestore permission errors before this transaction.
-       */
       await runTransaction(db, async (transaction) => {
         const latestSnapshot = await transaction.get(appointmentRef);
 
@@ -1874,31 +1744,6 @@ export default function useSWDS({
 
         assertStaffOwnsAppointment(latestData, staff);
 
-        if (getStatus(latestData) === "completed") {
-          throw new Error("This appointment has already been completed.");
-        }
-
-        if (
-          ![
-            "in-progress",
-            "serving",
-            "now-serving",
-          ].includes(getStatus(latestData))
-        ) {
-          throw new Error(
-            "Only an appointment currently being served can be completed."
-          );
-        }
-
-        if (
-          latestData.staffQueueId &&
-          latestData.staffQueueId !== staffQueue.staffQueueId
-        ) {
-          throw new Error(
-            "This appointment belongs to another staff member's queue."
-          );
-        }
-
         const serviceTaskSnapshots =
           await getLinkedServiceTaskSnapshots(
             transaction,
@@ -1912,6 +1757,35 @@ export default function useSWDS({
               "now-serving",
             ]
           );
+
+        if (
+          serviceTaskSnapshots.every(
+            ({ data }) => getStatus(data) === "completed"
+          )
+        ) {
+          throw new Error("This appointment has already been completed.");
+        }
+
+        if (
+          !serviceTaskSnapshots.some(({ data }) =>
+            ["in-progress", "serving", "now-serving"].includes(
+              getStatus(data)
+            )
+          )
+        ) {
+          throw new Error(
+            "Only service tasks currently being served can be completed."
+          );
+        }
+
+        if (
+          latestData.staffQueueId &&
+          latestData.staffQueueId !== staffQueue.staffQueueId
+        ) {
+          throw new Error(
+            "This appointment belongs to another staff member's queue."
+          );
+        }
 
         const completionUpdates = {
           status: "completed",
@@ -1930,10 +1804,6 @@ export default function useSWDS({
         );
       });
 
-      /*
-       * CLEAN THE STAFF-SPECIFIC PUBLIC QUEUE USING THE APPOINTMENT'S
-       * ORIGINAL QUEUE DATE AND HOUR, NOT THE CURRENT DATE AND HOUR.
-       */
       const publicQueueRef = staffQueue.publicQueueRef;
 
       await runTransaction(db, async (transaction) => {
@@ -1948,12 +1818,6 @@ export default function useSWDS({
         }
 
         const completedData = completedAppointmentSnapshot.data();
-
-        if (getStatus(completedData) !== "completed") {
-          throw new Error(
-            "The appointment has not been marked as completed."
-          );
-        }
 
         if (!belongsToOffice(completedData, officeName)) {
           throw new Error("This appointment does not belong to SWDS.");
@@ -1991,11 +1855,6 @@ export default function useSWDS({
           item.id
         );
 
-        /*
-         * Clear nowServing if the completed ticket was serving.
-         * Otherwise, retain it only if a remaining ticket confirms
-         * that it is genuinely being served.
-         */
         const nextNowServing = sameQueue
           ? isCurrentlyServing
             ? ""
@@ -2058,7 +1917,7 @@ export default function useSWDS({
 
     if (!isAssignedToCurrentStaff(appointment, staff)) {
       setActionError(
-        "You cannot reject this appointment because it or one of its services is assigned to another staff member."
+        "You cannot reject this appointment because none of its services is assigned to your account."
       );
       return;
     }
@@ -2106,7 +1965,7 @@ export default function useSWDS({
 
     if (!isAssignedToCurrentStaff(appointmentToReject, staff)) {
       setRejectionError(
-        "You cannot reject this appointment because it or one of its services is assigned to another staff member."
+        "You cannot reject this appointment because none of its services is assigned to your account."
       );
       return;
     }
@@ -2211,11 +2070,6 @@ export default function useSWDS({
           ),
         });
 
-        /*
-         * Use the rejected appointment's original queue slot.
-         * Do not use today's date alone to decide whether to clear
-         * the currently serving ticket.
-         */
         const publicData = publicSnapshot.data() || {};
         const publicTickets = readTickets(publicData);
 
@@ -2239,10 +2093,6 @@ export default function useSWDS({
           appointmentId
         );
 
-        /*
-         * Preserve a serving value only when a remaining public ticket
-         * confirms that it is actually being served.
-         */
         const nextNowServing = sameQueue
           ? isCurrentlyServing
             ? ""

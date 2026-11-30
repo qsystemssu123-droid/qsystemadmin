@@ -33,6 +33,23 @@ import { auth, db } from '../../services/firebase.js';
 
 const ADMIN_EMAIL = 'qsystemssu123@gmail.com';
 
+// Updated SWDS staff queue structure.
+// Each staff member has an independent queue document.
+const SWDS_STAFF = [
+  {
+    id: 'ZV3oQjx0sEUXxSgoTPasttBR8mj2',
+    name: 'Sir Glenn'
+  },
+  {
+    id: 'PZ8FXHKb96M3iLr2CqG28QnPmXf1',
+    name: 'Chenyl M. Maasin'
+  },
+  {
+    id: 'xjOMBJQiQBc2Skk2d1iAdchxOOi2',
+    name: 'Patricia Paula G. Gonzales'
+  }
+];
+
 // Normalize service IDs and names for reliable matching.
 const normalizeService = (value) =>
   String(value || '')
@@ -289,6 +306,60 @@ const getBookingMode = (appointment) => {
   }
 
   return 'online';
+};
+
+// Match a queue ticket to the parent appointment or one of its service tasks.
+const isRelatedQueueTicket = (
+  ticket,
+  appointmentId,
+  serviceTaskIds
+) => {
+  if (!ticket || typeof ticket !== 'object') {
+    return false;
+  }
+
+  const parentIds = [
+    ticket.appointmentId,
+    ticket.parentAppointmentId,
+    ticket.parentId
+  ]
+    .filter(Boolean)
+    .map((value) => String(value).trim());
+
+  if (parentIds.includes(appointmentId)) {
+    return true;
+  }
+
+  const taskIds = [
+    ticket.serviceTaskId,
+    ticket.appointmentServiceId,
+    ticket.taskId,
+    ticket.serviceId
+  ]
+    .filter(Boolean)
+    .map((value) => String(value).trim());
+
+  return taskIds.some((taskId) => serviceTaskIds.has(taskId));
+};
+
+// Find the next currently serving ticket in one staff member's queue.
+const getNextNowServing = (tickets) => {
+  const servingTicket = tickets.find((ticket) => {
+    const status = String(ticket?.status || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_]+/g, '-');
+
+    return (
+      status === 'in-progress' ||
+      status === 'serving' ||
+      status === 'now-serving'
+    );
+  });
+
+  return servingTicket?.queueNumber
+    ? String(servingTicket.queueNumber).trim()
+    : '';
 };
 
 export default function AppointmentsTable({
@@ -827,7 +898,7 @@ export default function AppointmentsTable({
     const confirmed = window.confirm(
       `Are you sure you want to delete appointment ${
         appointment.queueNumber || appointmentId
-      } for ${appointment.userName || 'this student'}?\n\nThis will delete the parent appointment, its related service tasks, and only its related queue tickets. Other queue tickets will remain untouched.`
+      } for ${appointment.userName || 'this student'}?\n\nThis will delete the parent appointment, its related service tasks, and only its related queue tickets from the assigned staff queues. Other queue tickets, queue documents, and queue counters will remain untouched.`
     );
 
     if (!confirmed) {
@@ -866,87 +937,110 @@ export default function AppointmentsTable({
         });
       });
 
+      // Collect service-task IDs so queue tickets can also be matched
+      // when a ticket contains a task ID but does not contain the parent ID.
+      const serviceTaskIds = new Set(
+        Array.from(serviceTaskDocuments.keys()).map((id) => String(id).trim())
+      );
+
       // Preserve the optional custom parent-delete handler.
       if (typeof onDeleteAppointment === 'function') {
         await onDeleteAppointment(appointment);
       }
 
-      // Remove only queue tickets related to this parent appointment.
-      // The queue document itself is NEVER deleted.
-      // All unrelated tickets and queue data are preserved.
+      // Remove only the deleted appointment's tickets from each independent
+      // SWDS staff queue. Never use the old shared queues/SWDS document.
+      //
+      // Queue documents:
+      // queues/SWDS_{staffUid}
+      //
+      // Each staff member's tickets and nowServing value are handled separately.
       await runTransaction(db, async (transaction) => {
         if (appointmentOffice === 'SWDS') {
-          const queueReference = doc(db, 'queues', 'SWDS');
-          const queueDocument = await transaction.get(queueReference);
+          // Read all three staff queue documents before performing writes.
+          const staffQueueReferences = SWDS_STAFF.map((staff) => ({
+            staff,
+            reference: doc(
+              db,
+              'queues',
+              `SWDS_${staff.id}`
+            )
+          }));
 
-          if (queueDocument.exists()) {
-            const queueData = queueDocument.data();
+          const staffQueueSnapshots = await Promise.all(
+            staffQueueReferences.map(({ reference }) =>
+              transaction.get(reference)
+            )
+          );
+
+          staffQueueSnapshots.forEach((queueSnapshot, index) => {
+            if (!queueSnapshot.exists()) {
+              return;
+            }
+
+            const queueData = queueSnapshot.data();
 
             const currentTickets = Array.isArray(queueData.tickets)
               ? queueData.tickets
               : [];
 
-            // Match using the parent appointment ID.
-            // This removes every service ticket belonging to this parent,
-            // without touching tickets belonging to other appointments.
+            // Remove only tickets belonging to this parent appointment
+            // or one of its child appointment_services documents.
             const remainingTickets = currentTickets.filter((ticket) => {
-              const ticketAppointmentId = String(
-                ticket?.appointmentId || ''
-              ).trim();
-
-              return ticketAppointmentId !== appointmentId;
+              return !isRelatedQueueTicket(
+                ticket,
+                appointmentId,
+                serviceTaskIds
+              );
             });
 
             const ticketsWereRemoved =
               remainingTickets.length !== currentTickets.length;
 
-            if (ticketsWereRemoved) {
-              const currentNowServing = String(
-                queueData.nowServing || ''
+            if (!ticketsWereRemoved) {
+              return;
+            }
+
+            const currentNowServing = String(
+              queueData.nowServing || ''
+            ).trim();
+
+            // Check whether the currently served ticket belongs to
+            // the appointment being deleted.
+            const deletedNowServing = currentTickets.some((ticket) => {
+              const ticketQueueNumber = String(
+                ticket?.queueNumber || ''
               ).trim();
 
-              // Check whether the deleted appointment was currently being served.
-              const deletedNowServing = currentTickets.some((ticket) => {
-                const ticketAppointmentId = String(
-                  ticket?.appointmentId || ''
-                ).trim();
+              return (
+                ticketQueueNumber === currentNowServing &&
+                isRelatedQueueTicket(
+                  ticket,
+                  appointmentId,
+                  serviceTaskIds
+                )
+              );
+            });
 
-                const ticketQueueNumber = String(
-                  ticket?.queueNumber || ''
-                ).trim();
+            let nextNowServing = currentNowServing;
 
-                return (
-                  ticketAppointmentId === appointmentId &&
-                  ticketQueueNumber === currentNowServing
-                );
-              });
-
-              let nextNowServing = currentNowServing;
-
-              if (deletedNowServing) {
-                const nextServingTicket = remainingTickets.find((ticket) => {
-                  const status = String(ticket?.status || '')
-                    .trim()
-                    .toLowerCase();
-
-                  return (
-                    status === 'in-progress' ||
-                    status === 'serving' ||
-                    status === 'now-serving'
-                  );
-                });
-
-                nextNowServing = nextServingTicket?.queueNumber || '';
-              }
-
-              // Update only the tickets array and nowServing.
-              // Do not delete queues/SWDS.
-              transaction.update(queueReference, {
-                tickets: remainingTickets,
-                nowServing: nextNowServing
-              });
+            // Recalculate nowServing only in the affected staff queue.
+            // Other staff members' nowServing values remain unchanged.
+            if (deletedNowServing) {
+              nextNowServing = getNextNowServing(remainingTickets);
             }
-          }
+
+            const queueReference =
+              staffQueueReferences[index].reference;
+
+            // Update only this staff queue's tickets and nowServing.
+            // Do not delete the queue document.
+            // Do not modify its queue counter.
+            transaction.update(queueReference, {
+              tickets: remainingTickets,
+              nowServing: nextNowServing
+            });
+          });
         }
 
         // Delete the parent appointment unless the custom handler already does it.
