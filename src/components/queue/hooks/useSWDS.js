@@ -221,6 +221,71 @@ const assertStaffOwnsAppointment = (item, staff) => {
   }
 };
 
+/*
+ * STAFF-SPECIFIC QUEUE DOCUMENTS
+ *
+ * Each SWDS staff member has an independent public queue and counter.
+ *
+ * Example:
+ * Staff UID: ZV3oQjx0sEUXxSgoTPasttBR8mj2
+ *
+ * Queue document:
+ * queues/SWDS_ZV3oQjx0sEUXxSgoTPasttBR8mj2
+ *
+ * Counter document:
+ * queue-counters/SWDS_ZV3oQjx0sEUXxSgoTPasttBR8mj2
+ *
+ * Queue code:
+ * SG-8MJ2
+ *
+ * Queue number:
+ * SWDS-SG-8MJ2-001
+ */
+const getStaffQueueContext = (staff) => {
+  if (!staff?.uid) {
+    throw new Error(
+      "Unable to identify your staff account. Please log in again."
+    );
+  }
+
+  const staffUid = String(staff.uid).trim();
+
+  if (!staffUid) {
+    throw new Error("Invalid staff account.");
+  }
+
+  const staffQueueId = `${OFFICE_NAME}_${staffUid}`;
+  const queueCode = `SG-${staffUid.slice(-4).toUpperCase()}`;
+
+  return {
+    staffUid,
+    staffQueueId,
+    queueCode,
+    queueDocumentId: staffQueueId,
+    counterDocumentId: staffQueueId,
+    staffEmail: staff.email || "",
+    staffName: staff.displayName || staff.email || "SWDS Staff",
+  };
+};
+
+const getStaffQueueRefs = (staff) => {
+  const context = getStaffQueueContext(staff);
+
+  return {
+    ...context,
+    publicQueueRef: doc(
+      db,
+      PUBLIC_QUEUE_COLLECTION,
+      context.queueDocumentId
+    ),
+    counterRef: doc(
+      db,
+      "queue-counters",
+      context.counterDocumentId
+    ),
+  };
+};
+
 const belongsToOffice = (item, officeName = OFFICE_NAME) => {
   const appointmentOffice = String(
     item?.office || item?.officeName || item?.department || ""
@@ -696,18 +761,84 @@ const isTicketForCurrentHour = (item, dateKey, hour) =>
   isTicketForDay(item, dateKey) &&
   getAppointmentQueueHour(item) === Number(hour);
 
-const publicTicket = (item, status, queueNumber) => ({
-  appointmentId: item.id,
-  queueNumber: String(queueNumber || item.queueNumber || ""),
+/*
+ * BUILDS A COMPLETE PUBLIC TICKET.
+ *
+ * The public ticket now includes the staff queue metadata and linked
+ * service information used by the per-staff queue documents.
+ */
+const publicTicket = (
+  item,
   status,
-  isPriority: item.isPriority === true,
-  queuePosition: Number(item.queuePosition || 0),
-  queueDate: item.queueDate || "",
-  queueHour:
-    item.queueHour !== undefined && item.queueHour !== null
-      ? Number(item.queueHour)
-      : null,
-});
+  queueNumber,
+  staffQueueContext = {}
+) => {
+  const services = Array.isArray(item?.services)
+    ? item.services
+    : [];
+
+  const firstService = services.find(
+    (service) => service && typeof service === "object"
+  );
+
+  return {
+    appointmentId: item.id,
+
+    serviceTaskId:
+      firstService?.serviceTaskId ||
+      getServiceTaskIds(item)[0] ||
+      "",
+
+    serviceId: firstService?.serviceId || "",
+    serviceName:
+      firstService?.serviceName ||
+      firstService?.name ||
+      getServiceLabel(item),
+
+    assignedStaffId:
+      item.assignedStaffId ||
+      item.staffId ||
+      firstService?.assignedStaffId ||
+      staffQueueContext.staffUid ||
+      "",
+
+    assignedStaffEmail:
+      item.assignedStaffEmail ||
+      item.staffEmail ||
+      firstService?.assignedStaffEmail ||
+      staffQueueContext.staffEmail ||
+      "",
+
+    assignedStaffName:
+      item.assignedStaffName ||
+      item.staffName ||
+      firstService?.assignedStaffName ||
+      staffQueueContext.staffName ||
+      "",
+
+    staffQueueId:
+      item.staffQueueId ||
+      staffQueueContext.staffQueueId ||
+      "",
+
+    queueCode:
+      item.queueCode ||
+      staffQueueContext.queueCode ||
+      "",
+
+    queueNumber: String(queueNumber || item.queueNumber || ""),
+    status,
+    isPriority: item.isPriority === true,
+    queuePosition: Number(item.queuePosition || 0),
+    queueDate: item.queueDate || "",
+    queueHour:
+      item.queueHour !== undefined && item.queueHour !== null
+        ? Number(item.queueHour)
+        : null,
+
+    services,
+  };
+};
 
 const readTickets = (data) =>
   Array.isArray(data?.tickets) ? data.tickets : [];
@@ -721,8 +852,8 @@ const withoutTicket = (tickets, appointmentId) =>
  * A nowServing value is valid only when a matching public ticket exists
  * and that ticket is actually marked as serving.
  *
- * This prevents an old value such as SWDS-001 from remaining active
- * when the actual public queue only contains an approved SWDS-003.
+ * This prevents an old value from remaining active when the actual
+ * staff-specific public queue no longer contains a serving ticket.
  */
 const getValidNowServing = (publicData, tickets = readTickets(publicData)) => {
   const nowServing = String(publicData?.nowServing || "").trim();
@@ -781,6 +912,9 @@ const getTimestamp = (item) => {
 
 /*
  * MATCHES A PUBLIC QUEUE TO THE APPOINTMENT'S ORIGINAL QUEUE SLOT.
+ *
+ * Each staff member now has a separate queue document, so this function
+ * compares the original date and hour inside that staff-specific queue.
  *
  * Do not compare against the current clock here. An appointment can
  * finish after its queue hour has changed.
@@ -1187,7 +1321,18 @@ export default function useSWDS({
         !isAheadOfTimeAppointment(item, currentDateTime)
     ) || null;
 
-  const officeHasCurrentlyServingAppointment = allOfficeAppointments.some(
+  /*
+   * IMPORTANT FIX:
+   *
+   * Only check appointments assigned to the currently logged-in staff.
+   *
+   * Previously, this checked allOfficeAppointments. That meant an
+   * appointment being served by Staff A blocked Staff B as well.
+   *
+   * officeAppointments is already filtered using the current staff's
+   * assignment, so each staff member now has an independent serving lock.
+   */
+  const officeHasCurrentlyServingAppointment = officeAppointments.some(
     (item) =>
       isServing(item) &&
       isTicketForCurrentHour(item, todayKey, currentQueueHour) &&
@@ -1244,12 +1389,10 @@ export default function useSWDS({
         await getLinkedServiceTaskQueryRefs(item.id);
 
       const appointmentRef = doc(db, "appointments", item.id);
-      const counterRef = doc(db, "queue-counters", officeName);
-      const publicQueueRef = doc(
-        db,
-        PUBLIC_QUEUE_COLLECTION,
-        officeName
-      );
+
+      const staffQueue = getStaffQueueRefs(staff);
+      const counterRef = staffQueue.counterRef;
+      const publicQueueRef = staffQueue.publicQueueRef;
 
       const assignedNumber = await runTransaction(
         db,
@@ -1311,6 +1454,10 @@ export default function useSWDS({
               ? Number(counterData.lastNumber || 0)
               : 0;
 
+          /*
+           * Only count appointments assigned to this staff member.
+           * Queue numbers are independent for every SWDS staff queue.
+           */
           const highestCurrentHour = Math.max(
             0,
             ...appointmentsRef.current
@@ -1318,12 +1465,13 @@ export default function useSWDS({
                 (appointment) =>
                   appointment.id !== item.id &&
                   belongsToOffice(appointment, officeName) &&
+                  isAssignedToCurrentStaff(appointment, staff) &&
                   isTicketForCurrentHour(appointment, dateKey, hourKey)
               )
               .map((appointment) => {
                 const match = String(
                   appointment.queueNumber || ""
-                ).match(/^SWDS-?(\d+)$/i);
+                ).match(/^SWDS-(?:SG-[A-Z0-9]+-)?(\d+)$/i);
 
                 return match ? Number(match[1]) : 0;
               })
@@ -1332,12 +1480,22 @@ export default function useSWDS({
           const nextNumber =
             Math.max(sameHourCounter, highestCurrentHour) + 1;
 
-          const queueNumber = `SWDS-${String(nextNumber).padStart(3, "0")}`;
+          const queueNumber =
+            `SWDS-${staffQueue.queueCode}-${String(nextNumber).padStart(3, "0")}`;
+
+          const queueMetadata = {
+            staffQueueId: staffQueue.staffQueueId,
+            queueCode: staffQueue.queueCode,
+            staffId: staffQueue.staffUid,
+            staffEmail: staffQueue.staffEmail,
+            staffName: staffQueue.staffName,
+          };
 
           transaction.set(
             counterRef,
             {
               office: officeName,
+              ...queueMetadata,
               queueDate: dateKey,
               queueHour: hourKey,
               lastNumber: nextNumber,
@@ -1359,9 +1517,8 @@ export default function useSWDS({
             : [];
 
           /*
-           * FIX:
            * Preserve nowServing only if it matches a ticket that is
-           * genuinely marked as serving. Stale values are cleared.
+           * genuinely marked as serving.
            */
           const validNowServing = sameHourPublicQueue
             ? getValidNowServing(publicData, tickets)
@@ -1370,6 +1527,8 @@ export default function useSWDS({
           const approvedAppointment = {
             ...appointmentData,
             id: item.id,
+            ...queueMetadata,
+            queueNumber,
             queueDate: dateKey,
             queueHour: hourKey,
             queuePosition: nextNumber,
@@ -1379,6 +1538,7 @@ export default function useSWDS({
             publicQueueRef,
             {
               office: officeName,
+              ...queueMetadata,
               queueDate: dateKey,
               queueHour: hourKey,
               nowServing: validNowServing,
@@ -1387,7 +1547,8 @@ export default function useSWDS({
                 publicTicket(
                   approvedAppointment,
                   "approved",
-                  queueNumber
+                  queueNumber,
+                  staffQueue
                 ),
               ],
               updatedAt: serverTimestamp(),
@@ -1397,6 +1558,7 @@ export default function useSWDS({
 
           const approvalUpdates = {
             status: "approved",
+            ...queueMetadata,
             queueNumber,
             queuePosition: nextNumber,
             queueDate: dateKey,
@@ -1458,6 +1620,10 @@ export default function useSWDS({
   const handleStartServing = async (item) => {
     if (processingId) return;
 
+    /*
+     * This restriction now checks only the current staff member's
+     * serving appointment, not appointments belonging to other staff.
+     */
     if (officeHasCurrentlyServingAppointment) {
       setActionError(
         "Please complete the currently serving appointment first."
@@ -1487,11 +1653,9 @@ export default function useSWDS({
         await getLinkedServiceTaskQueryRefs(item.id);
 
       const appointmentRef = doc(db, "appointments", item.id);
-      const publicQueueRef = doc(
-        db,
-        PUBLIC_QUEUE_COLLECTION,
-        officeName
-      );
+
+      const staffQueue = getStaffQueueRefs(staff);
+      const publicQueueRef = staffQueue.publicQueueRef;
 
       await runTransaction(db, async (transaction) => {
         const snapshot = await transaction.get(appointmentRef);
@@ -1551,6 +1715,15 @@ export default function useSWDS({
           throw new Error("This appointment has no assigned queue number.");
         }
 
+        if (
+          data.staffQueueId &&
+          data.staffQueueId !== staffQueue.staffQueueId
+        ) {
+          throw new Error(
+            "This appointment belongs to another staff member's queue."
+          );
+        }
+
         const publicData = publicSnapshot.data() || {};
 
         const sameHourPublicQueue =
@@ -1562,7 +1735,6 @@ export default function useSWDS({
           : [];
 
         /*
-         * FIX:
          * Do not block serving because of a stale nowServing value.
          * Only a matching ticket with an active serving status counts.
          */
@@ -1577,10 +1749,19 @@ export default function useSWDS({
           throw new Error("Another ticket is currently being served.");
         }
 
+        const queueMetadata = {
+          staffQueueId: staffQueue.staffQueueId,
+          queueCode: staffQueue.queueCode,
+          staffId: staffQueue.staffUid,
+          staffEmail: staffQueue.staffEmail,
+          staffName: staffQueue.staffName,
+        };
+
         transaction.set(
           publicQueueRef,
           {
             office: officeName,
+            ...queueMetadata,
             queueDate: dateKey,
             queueHour: hourKey,
             nowServing: data.queueNumber,
@@ -1590,10 +1771,13 @@ export default function useSWDS({
                 {
                   ...data,
                   id: item.id,
+                  ...queueMetadata,
                   queueDate: dateKey,
                   queueHour: hourKey,
                 },
-                "in-progress"
+                "in-progress",
+                data.queueNumber,
+                staffQueue
               ),
             ],
             updatedAt: serverTimestamp(),
@@ -1603,6 +1787,7 @@ export default function useSWDS({
 
         const servingUpdates = {
           status: "in-progress",
+          ...queueMetadata,
           servingAt: serverTimestamp(),
           servingBy: staff.uid,
           servingByEmail: staff.email || "",
@@ -1635,215 +1820,238 @@ export default function useSWDS({
    *
    * It no longer compares the queue against the current clock.
    * This prevents an old hourly queue from keeping a stale nowServing.
+   *
+   * The cleanup now targets the current staff member's queue document.
    */
-    const handleCompleteAppointment = async (item) => {
-      if (processingId) return;
+  const handleCompleteAppointment = async (item) => {
+    if (processingId) return;
 
-      const staff = auth.currentUser;
+    const staff = auth.currentUser;
 
-      if (!staff) {
-        setActionError("Your session has expired. Please log in again.");
-        return;
-      }
+    if (!staff) {
+      setActionError("Your session has expired. Please log in again.");
+      return;
+    }
 
-      if (!isAssignedToCurrentStaff(item, staff)) {
-        setActionError(
-          "You cannot complete this appointment because it or one of its services is assigned to another staff member."
-        );
-        return;
-      }
+    if (!isAssignedToCurrentStaff(item, staff)) {
+      setActionError(
+        "You cannot complete this appointment because it or one of its services is assigned to another staff member."
+      );
+      return;
+    }
 
-      setProcessingId(item.id);
-      clearMessages();
+    setProcessingId(item.id);
+    clearMessages();
 
-      try {
-        const appointmentRef = doc(db, "appointments", item.id);
+    try {
+      const appointmentRef = doc(db, "appointments", item.id);
 
-        const queriedServiceTaskRefs =
-          await getLinkedServiceTaskQueryRefs(item.id);
+      const staffQueue = getStaffQueueRefs(staff);
 
-        /*
-        * COMPLETE THE PARENT APPOINTMENT AND ALL LINKED CHILD TASKS
-        * IN ONE TRANSACTION.
-        *
-        * Do not call completeAppointment(item.id) here.
-        * That callback performs a separate completion write and can
-        * trigger Firestore permission errors before this transaction.
-        */
-        await runTransaction(db, async (transaction) => {
-          const latestSnapshot = await transaction.get(appointmentRef);
+      const queriedServiceTaskRefs =
+        await getLinkedServiceTaskQueryRefs(item.id);
 
-          if (!latestSnapshot.exists()) {
-            throw new Error("The appointment could not be found.");
-          }
+      /*
+       * COMPLETE THE PARENT APPOINTMENT AND ALL LINKED CHILD TASKS
+       * IN ONE TRANSACTION.
+       *
+       * Do not call completeAppointment(item.id) here.
+       * That callback performs a separate completion write and can
+       * trigger Firestore permission errors before this transaction.
+       */
+      await runTransaction(db, async (transaction) => {
+        const latestSnapshot = await transaction.get(appointmentRef);
 
-          const latestData = latestSnapshot.data();
+        if (!latestSnapshot.exists()) {
+          throw new Error("The appointment could not be found.");
+        }
 
-          if (!belongsToOffice(latestData, officeName)) {
-            throw new Error("This appointment does not belong to SWDS.");
-          }
+        const latestData = latestSnapshot.data();
 
-          assertStaffOwnsAppointment(latestData, staff);
+        if (!belongsToOffice(latestData, officeName)) {
+          throw new Error("This appointment does not belong to SWDS.");
+        }
 
-          if (getStatus(latestData) === "completed") {
-            throw new Error("This appointment has already been completed.");
-          }
+        assertStaffOwnsAppointment(latestData, staff);
 
-          if (
-            ![
+        if (getStatus(latestData) === "completed") {
+          throw new Error("This appointment has already been completed.");
+        }
+
+        if (
+          ![
+            "in-progress",
+            "serving",
+            "now-serving",
+          ].includes(getStatus(latestData))
+        ) {
+          throw new Error(
+            "Only an appointment currently being served can be completed."
+          );
+        }
+
+        if (
+          latestData.staffQueueId &&
+          latestData.staffQueueId !== staffQueue.staffQueueId
+        ) {
+          throw new Error(
+            "This appointment belongs to another staff member's queue."
+          );
+        }
+
+        const serviceTaskSnapshots =
+          await getLinkedServiceTaskSnapshots(
+            transaction,
+            latestData,
+            item.id,
+            staff,
+            queriedServiceTaskRefs,
+            [
               "in-progress",
               "serving",
               "now-serving",
-            ].includes(getStatus(latestData))
-          ) {
-            throw new Error(
-              "Only an appointment currently being served can be completed."
-            );
-          }
-
-          const serviceTaskSnapshots =
-            await getLinkedServiceTaskSnapshots(
-              transaction,
-              latestData,
-              item.id,
-              staff,
-              queriedServiceTaskRefs,
-              [
-                "in-progress",
-                "serving",
-                "now-serving",
-              ]
-            );
-
-          const completionUpdates = {
-            status: "completed",
-            completedAt: serverTimestamp(),
-            completedBy: staff.uid,
-            completedByEmail: staff.email || "",
-            updatedAt: serverTimestamp(),
-          };
-
-          synchronizeServiceTaskWrites(
-            transaction,
-            appointmentRef,
-            latestData,
-            serviceTaskSnapshots,
-            completionUpdates
+            ]
           );
-        });
 
-        /*
-        * CLEAN THE PUBLIC QUEUE USING THE APPOINTMENT'S ORIGINAL
-        * QUEUE DATE AND HOUR, NOT THE CURRENT DATE AND HOUR.
-        */
-        const publicQueueRef = doc(
-          db,
-          PUBLIC_QUEUE_COLLECTION,
-          officeName
+        const completionUpdates = {
+          status: "completed",
+          completedAt: serverTimestamp(),
+          completedBy: staff.uid,
+          completedByEmail: staff.email || "",
+          updatedAt: serverTimestamp(),
+        };
+
+        synchronizeServiceTaskWrites(
+          transaction,
+          appointmentRef,
+          latestData,
+          serviceTaskSnapshots,
+          completionUpdates
         );
+      });
 
-        await runTransaction(db, async (transaction) => {
-          const [completedAppointmentSnapshot, publicSnapshot] =
-            await Promise.all([
-              transaction.get(appointmentRef),
-              transaction.get(publicQueueRef),
-            ]);
+      /*
+       * CLEAN THE STAFF-SPECIFIC PUBLIC QUEUE USING THE APPOINTMENT'S
+       * ORIGINAL QUEUE DATE AND HOUR, NOT THE CURRENT DATE AND HOUR.
+       */
+      const publicQueueRef = staffQueue.publicQueueRef;
 
-          if (!completedAppointmentSnapshot.exists()) {
-            throw new Error("The completed appointment could not be found.");
-          }
+      await runTransaction(db, async (transaction) => {
+        const [completedAppointmentSnapshot, publicSnapshot] =
+          await Promise.all([
+            transaction.get(appointmentRef),
+            transaction.get(publicQueueRef),
+          ]);
 
-          const completedData = completedAppointmentSnapshot.data();
-
-          if (getStatus(completedData) !== "completed") {
-            throw new Error(
-              "The appointment has not been marked as completed."
-            );
-          }
-
-          if (!belongsToOffice(completedData, officeName)) {
-            throw new Error("This appointment does not belong to SWDS.");
-          }
-
-          const publicData = publicSnapshot.data() || {};
-          const existingTickets = readTickets(publicData);
-
-          const completedQueueNumber = String(
-            completedData.queueNumber || item.queueNumber || ""
-          ).trim();
-
-          const sameQueue = isSameAppointmentQueue(
-            publicData,
-            completedData
-          );
-
-          const isCurrentlyServing =
-            sameQueue &&
-            completedQueueNumber &&
-            String(publicData.nowServing || "").trim() ===
-              completedQueueNumber;
-
-          const remainingTickets = withoutTicket(
-            existingTickets,
-            item.id
-          );
-
-          /*
-          * Clear nowServing if the completed ticket was serving.
-          * Otherwise, retain it only if a remaining ticket confirms
-          * that it is genuinely being served.
-          */
-          const nextNowServing = sameQueue
-            ? isCurrentlyServing
-              ? ""
-              : getValidNowServing(publicData, remainingTickets)
-            : publicData.nowServing || "";
-
-          transaction.set(
-            publicQueueRef,
-            {
-              office: officeName,
-              nowServing: nextNowServing,
-              tickets: remainingTickets,
-              updatedAt: serverTimestamp(),
-            },
-            { merge: true }
-          );
-        });
-
-        let emailMessage = "";
-
-        if (isWalkInAppointment(item)) {
-          try {
-            const emailResult = await sendWalkInCompletionEmail(
-              item,
-              officeName
-            );
-
-            if (emailResult.sent) {
-              emailMessage =
-                ` A completion email was successfully sent to ${emailResult.email}.`;
-            }
-          } catch (emailError) {
-            console.error("Walk-in completion email failed:", emailError);
-
-            emailMessage =
-              ` However, the completion email failed: ${
-                emailError?.message || "Unknown email error"
-              }`;
-          }
+        if (!completedAppointmentSnapshot.exists()) {
+          throw new Error("The completed appointment could not be found.");
         }
 
-        setActionSuccess(
-          `Appointment ${item.queueNumber || ""} completed successfully.${emailMessage}`
+        const completedData = completedAppointmentSnapshot.data();
+
+        if (getStatus(completedData) !== "completed") {
+          throw new Error(
+            "The appointment has not been marked as completed."
+          );
+        }
+
+        if (!belongsToOffice(completedData, officeName)) {
+          throw new Error("This appointment does not belong to SWDS.");
+        }
+
+        if (
+          completedData.staffQueueId &&
+          completedData.staffQueueId !== staffQueue.staffQueueId
+        ) {
+          throw new Error(
+            "This appointment belongs to another staff member's queue."
+          );
+        }
+
+        const publicData = publicSnapshot.data() || {};
+        const existingTickets = readTickets(publicData);
+
+        const completedQueueNumber = String(
+          completedData.queueNumber || item.queueNumber || ""
+        ).trim();
+
+        const sameQueue = isSameAppointmentQueue(
+          publicData,
+          completedData
         );
-      } catch (error) {
-        console.error("Failed to complete appointment:", error);
-        setActionError(error?.message || "Failed to complete appointment.");
-      } finally {
-        setProcessingId(null);
+
+        const isCurrentlyServing =
+          sameQueue &&
+          completedQueueNumber &&
+          String(publicData.nowServing || "").trim() ===
+            completedQueueNumber;
+
+        const remainingTickets = withoutTicket(
+          existingTickets,
+          item.id
+        );
+
+        /*
+         * Clear nowServing if the completed ticket was serving.
+         * Otherwise, retain it only if a remaining ticket confirms
+         * that it is genuinely being served.
+         */
+        const nextNowServing = sameQueue
+          ? isCurrentlyServing
+            ? ""
+            : getValidNowServing(publicData, remainingTickets)
+          : publicData.nowServing || "";
+
+        transaction.set(
+          publicQueueRef,
+          {
+            office: officeName,
+            staffQueueId: staffQueue.staffQueueId,
+            queueCode: staffQueue.queueCode,
+            staffId: staffQueue.staffUid,
+            staffEmail: staffQueue.staffEmail,
+            staffName: staffQueue.staffName,
+            nowServing: nextNowServing,
+            tickets: remainingTickets,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      });
+
+      let emailMessage = "";
+
+      if (isWalkInAppointment(item)) {
+        try {
+          const emailResult = await sendWalkInCompletionEmail(
+            item,
+            officeName
+          );
+
+          if (emailResult.sent) {
+            emailMessage =
+              ` A completion email was successfully sent to ${emailResult.email}.`;
+          }
+        } catch (emailError) {
+          console.error("Walk-in completion email failed:", emailError);
+
+          emailMessage =
+            ` However, the completion email failed: ${
+              emailError?.message || "Unknown email error"
+            }`;
+        }
       }
-    };
+
+      setActionSuccess(
+        `Appointment ${item.queueNumber || ""} completed successfully.${emailMessage}`
+      );
+    } catch (error) {
+      console.error("Failed to complete appointment:", error);
+      setActionError(error?.message || "Failed to complete appointment.");
+    } finally {
+      setProcessingId(null);
+    }
+  };
 
   const openRejectModal = (appointment) => {
     const staff = auth.currentUser;
@@ -1914,11 +2122,9 @@ export default function useSWDS({
         "rejected-appointments",
         appointmentId
       );
-      const publicQueueRef = doc(
-        db,
-        PUBLIC_QUEUE_COLLECTION,
-        officeName
-      );
+
+      const staffQueue = getStaffQueueRefs(staff);
+      const publicQueueRef = staffQueue.publicQueueRef;
 
       const queriedServiceTaskRefs =
         await getLinkedServiceTaskQueryRefs(appointmentId);
@@ -1938,6 +2144,15 @@ export default function useSWDS({
         }
 
         assertStaffOwnsAppointment(appointmentData, staff);
+
+        if (
+          appointmentData.staffQueueId &&
+          appointmentData.staffQueueId !== staffQueue.staffQueueId
+        ) {
+          throw new Error(
+            "This appointment belongs to another staff member's queue."
+          );
+        }
 
         const currentStatus = getStatus(appointmentData);
 
@@ -2038,6 +2253,11 @@ export default function useSWDS({
           publicQueueRef,
           {
             office: officeName,
+            staffQueueId: staffQueue.staffQueueId,
+            queueCode: staffQueue.queueCode,
+            staffId: staffQueue.staffUid,
+            staffEmail: staffQueue.staffEmail,
+            staffName: staffQueue.staffName,
             nowServing: nextNowServing,
             tickets: remainingTickets,
             updatedAt: serverTimestamp(),

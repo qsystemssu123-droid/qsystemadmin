@@ -1,3 +1,4 @@
+
 import { useEffect, useState } from "react";
 import {
   UserPlus,
@@ -157,9 +158,66 @@ const isTicketForCurrentHour = (item, dateKey, hour) => {
 const readTickets = (data) =>
   Array.isArray(data?.tickets) ? data.tickets : [];
 
-const getQueueNumberValue = (value) => {
-  const match = String(value || "").match(/^SWDS-?(\d+)$/i);
+// Extract the sequence number only when the ticket belongs
+// to the specified staff queue code.
+const getQueueNumberValue = (value, queueCode) => {
+  const escapedQueueCode = String(queueCode || "").replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&"
+  );
+
+  const match = String(value || "").match(
+    new RegExp(`^SWDS-${escapedQueueCode}-(\\d+)$`, "i")
+  );
+
   return match ? Number(match[1]) : 0;
+};
+
+// Generate a stable staff-specific queue identity.
+// The UID suffix prevents staff members with similar names
+// from accidentally sharing the same queue-number prefix.
+const getStaffQueueIdentity = (officeName, staff, staffName = "") => {
+  const staffUid = String(staff?.uid || "").trim();
+  const staffEmail = String(staff?.email || "").trim().toLowerCase();
+
+  if (!staffUid && !staffEmail) {
+    throw new Error(
+      "Unable to identify your staff account. Please log in again."
+    );
+  }
+
+  const identity = staffUid || staffEmail;
+
+  const safeIdentity = identity.replace(/[^a-zA-Z0-9_-]/g, "_");
+
+  const nameParts = String(
+    staffName || staff?.displayName || staffEmail.split("@")[0] || "STAFF"
+  )
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const initials = nameParts
+    .map((part) => part.replace(/[^a-zA-Z0-9]/g, ""))
+    .filter(Boolean)
+    .map((part) => part[0])
+    .join("")
+    .toUpperCase()
+    .slice(0, 4) || "STAFF";
+
+  const uidSuffix = identity
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(-4)
+    .toUpperCase() || "0000";
+
+  const queueCode = `${initials}-${uidSuffix}`;
+
+  return {
+    staffQueueId: `${officeName}_${safeIdentity}`,
+    queueCode,
+    staffId: staffUid,
+    staffEmail,
+  };
 };
 
 const publicTicket = (item) => ({
@@ -167,9 +225,14 @@ const publicTicket = (item) => ({
   serviceTaskId: item.serviceTaskId,
   serviceId: item.serviceId,
   serviceName: item.serviceName,
+
   assignedStaffId: item.assignedStaffId,
   assignedStaffEmail: item.assignedStaffEmail,
   assignedStaffName: item.assignedStaffName,
+
+  staffQueueId: item.staffQueueId,
+  queueCode: item.queueCode,
+
   queueNumber: String(item.queueNumber || ""),
   status: item.status,
   isPriority: item.isPriority === true,
@@ -514,16 +577,24 @@ export default function WalkIn({
         "current"
       );
 
+      // Each staff member gets a separate counter and public queue.
+      // The staff UID is used for the Firestore document identity.
+      const initialQueueIdentity = getStaffQueueIdentity(
+        officeName,
+        currentStaff,
+        selectedServices[0]?.assignedStaffName
+      );
+
       const counterRef = doc(
         db,
         "queue-counters",
-        officeName
+        initialQueueIdentity.staffQueueId
       );
 
       const publicQueueRef = doc(
         db,
         PUBLIC_QUEUE_COLLECTION,
-        officeName
+        initialQueueIdentity.staffQueueId
       );
 
       // Each selected service gets its own appointment and task.
@@ -597,6 +668,56 @@ export default function WalkIn({
             }
           );
 
+          // Confirm that all verified services still belong
+          // to the same staff member.
+          const verifiedStaffIds = [
+            ...new Set(
+              verifiedServices.map((service) =>
+                String(service.assignedStaffId || "")
+              )
+            ),
+          ];
+
+          const verifiedStaffEmails = [
+            ...new Set(
+              verifiedServices.map((service) =>
+                normalizeEmail(service.assignedStaffEmail)
+              )
+            ),
+          ];
+
+          if (
+            verifiedStaffIds.length > 1 ||
+            verifiedStaffEmails.length > 1
+          ) {
+            throw new Error(
+              "The selected services are no longer assigned to the same staff member. Refresh the page and try again."
+            );
+          }
+
+          const staffName =
+            verifiedServices[0]?.assignedStaffName ||
+            currentStaff.displayName ||
+            currentStaff.email ||
+            "SWDS Staff";
+
+          const staffQueueIdentity = getStaffQueueIdentity(
+            officeName,
+            currentStaff,
+            staffName
+          );
+
+          // Ensure the queue identity used by the transaction
+          // is the same identity used to create the document refs.
+          if (
+            staffQueueIdentity.staffQueueId !==
+            initialQueueIdentity.staffQueueId
+          ) {
+            throw new Error(
+              "Your staff queue identity changed. Please refresh the page and try again."
+            );
+          }
+
           const dateTime = getManilaDateTime();
           const dateKey = dateTime.dateKey;
           const queueHour = dateTime.hour;
@@ -625,6 +746,10 @@ export default function WalkIn({
             ? readTickets(publicData)
             : [];
 
+          const queueCode = initialQueueIdentity.queueCode;
+
+          // Only consider appointments belonging to this staff
+          // and using this staff member's queue-number prefix.
           const highestAppointmentNumber = Math.max(
             0,
             ...appointments
@@ -634,6 +759,23 @@ export default function WalkIn({
                     .trim()
                     .toLowerCase() === officeName.toLowerCase()
               )
+              .filter((item) => {
+                const assignedStaffId = String(
+                  item?.assignedStaffId || ""
+                ).trim();
+
+                const assignedStaffEmail = normalizeEmail(
+                  item?.assignedStaffEmail
+                );
+
+                return (
+                  (assignedStaffId &&
+                    assignedStaffId === currentStaff.uid) ||
+                  (assignedStaffEmail &&
+                    assignedStaffEmail ===
+                      normalizeEmail(currentStaff.email))
+                );
+              })
               .filter((item) =>
                 isTicketForCurrentHour(
                   item,
@@ -642,14 +784,20 @@ export default function WalkIn({
                 )
               )
               .map((item) =>
-                getQueueNumberValue(item.queueNumber)
+                getQueueNumberValue(
+                  item.queueNumber,
+                  queueCode
+                )
               )
           );
 
           const highestPublicTicketNumber = Math.max(
             0,
             ...existingTickets.map((ticket) =>
-              getQueueNumberValue(ticket.queueNumber)
+              getQueueNumberValue(
+                ticket.queueNumber,
+                queueCode
+              )
             )
           );
 
@@ -665,7 +813,7 @@ export default function WalkIn({
           verifiedServices.forEach((service, index) => {
             nextNumber += 1;
 
-            const queueNumber = `SWDS-${String(
+            const queueNumber = `SWDS-${queueCode}-${String(
               nextNumber
             ).padStart(3, "0")}`;
 
@@ -678,11 +826,16 @@ export default function WalkIn({
               serviceId: service.serviceId,
               serviceName: service.serviceName,
               serviceTaskId: serviceTaskRef.id,
+
               assignedStaffId: service.assignedStaffId,
               assignedStaffEmail:
                 service.assignedStaffEmail,
               assignedStaffName:
                 service.assignedStaffName,
+
+              staffQueueId: staffQueueIdentity.staffQueueId,
+              queueCode,
+
               queueNumber,
               status: "approved",
             };
@@ -710,6 +863,10 @@ export default function WalkIn({
                 service.assignedStaffEmail,
               assignedStaffName:
                 service.assignedStaffName,
+
+              // Staff-specific queue information.
+              staffQueueId: staffQueueIdentity.staffQueueId,
+              queueCode,
 
               totalServices: 1,
               pendingServices: 1,
@@ -766,6 +923,10 @@ export default function WalkIn({
               assignedStaffName:
                 service.assignedStaffName,
 
+              // Staff-specific queue information.
+              staffQueueId: staffQueueIdentity.staffQueueId,
+              queueCode,
+
               bookingSlotId: null,
 
               reason: reason || service.serviceName,
@@ -801,12 +962,17 @@ export default function WalkIn({
                 serviceTaskId: serviceTaskRef.id,
                 serviceId: service.serviceId,
                 serviceName: service.serviceName,
+
                 assignedStaffId:
                   service.assignedStaffId,
                 assignedStaffEmail:
                   service.assignedStaffEmail,
                 assignedStaffName:
                   service.assignedStaffName,
+
+                staffQueueId: staffQueueIdentity.staffQueueId,
+                queueCode,
+
                 queueNumber,
                 status: "approved",
                 isPriority: walkInPriority,
@@ -820,22 +986,41 @@ export default function WalkIn({
             assignedQueueNumbers.push(queueNumber);
           });
 
+          // Update only this staff member's queue counter.
           transaction.set(
             counterRef,
             {
               office: officeName,
+
+              staffId: currentStaff.uid,
+              staffEmail: currentStaff.email || "",
+              staffName,
+
+              staffQueueId: staffQueueIdentity.staffQueueId,
+              queueCode,
+
               queueDate: dateKey,
               queueHour,
               lastNumber: nextNumber,
+
               updatedAt: serverTimestamp(),
             },
             { merge: true }
           );
 
+          // Update only this staff member's public queue.
           transaction.set(
             publicQueueRef,
             {
               office: officeName,
+
+              staffId: currentStaff.uid,
+              staffEmail: currentStaff.email || "",
+              staffName,
+
+              staffQueueId: staffQueueIdentity.staffQueueId,
+              queueCode,
+
               queueDate: dateKey,
               queueHour,
 

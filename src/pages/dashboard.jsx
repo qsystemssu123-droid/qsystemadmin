@@ -1,4 +1,6 @@
+
 import { useState, useEffect } from 'react';
+
 import {
   collection,
   doc,
@@ -51,6 +53,11 @@ const SWDS_STAFF = [
     label: 'Staff 3'
   }
 ];
+
+// Get the individual public queue document ID for a staff member.
+// This matches the document IDs created by useSWDS.
+const getStaffQueueDocumentId = (staffId) =>
+  `SWDS_${staffId}`;
 
 // Normalize appointment status values.
 const normalizeStatus = (status) =>
@@ -456,8 +463,19 @@ const findServiceTaskForTicket = (
 };
 
 // Check whether a ticket belongs to the selected staff member.
+// queueStaffId comes from the individual queue document itself.
+// This allows tickets without embedded staff metadata to be
+// correctly identified as belonging to that queue.
 const belongsToStaff = (ticket, staff) => {
   if (!ticket || !staff) return false;
+
+  const queueStaffId = normalizeStaffValue(
+    ticket.queueStaffId || ''
+  );
+
+  if (queueStaffId) {
+    return queueStaffId === normalizeStaffValue(staff.id);
+  }
 
   const assignedStaffId = normalizeStaffValue(
     ticket.assignedStaffId ||
@@ -484,8 +502,10 @@ const belongsToStaff = (ticket, staff) => {
       assignedStaffName !== '' &&
       (
         assignedStaffName === normalizeStaffValue(staff.name) ||
-        assignedStaffName === normalizeStaffValue('Glenn') &&
+        (
+          assignedStaffName === normalizeStaffValue('Glenn') &&
           staff.id === SWDS_STAFF[0].id
+        )
       )
     )
   );
@@ -495,7 +515,10 @@ const belongsToStaff = (ticket, staff) => {
 function SWDSQueueMonitor() {
   const [queueAppointments, setQueueAppointments] = useState([]);
   const [serviceTasks, setServiceTasks] = useState([]);
-  const [publicQueue, setPublicQueue] = useState(null);
+
+  // Each staff member now has a separate public queue document.
+  // The object is keyed by the staff UID.
+  const [publicQueues, setPublicQueues] = useState({});
 
   const [selectedStaffId, setSelectedStaffId] = useState(
     SWDS_STAFF[0].id
@@ -519,6 +542,17 @@ function SWDSQueueMonitor() {
   const [publicQueueError, setPublicQueueError] =
     useState('');
 
+  // Track which individual staff queue listeners have completed
+  // their initial snapshot, including listeners that return errors.
+  const [loadedStaffQueues, setLoadedStaffQueues] =
+    useState(() => new Set());
+
+  // Determine whether every staff queue has completed its initial load.
+  // This also makes loadedStaffQueues an actively used state value.
+  const allStaffQueuesLoaded = SWDS_STAFF.every((staff) =>
+    loadedStaffQueues.has(staff.id)
+  );
+
   const [currentDateTime, setCurrentDateTime] = useState(
     () => getManilaDateTime()
   );
@@ -527,6 +561,10 @@ function SWDSQueueMonitor() {
     SWDS_STAFF.find(
       (staff) => staff.id === selectedStaffId
     ) || SWDS_STAFF[0];
+
+  // Get the selected staff member's own public queue.
+  const selectedPublicQueue =
+    publicQueues[selectedStaff.id] || null;
 
   // Keep the monitor synchronized with Philippine time.
   // This only refreshes the display; it does not approve appointments.
@@ -622,78 +660,158 @@ function SWDSQueueMonitor() {
       }
     );
 
-    // Listen to the authoritative public SWDS queue.
-    const publicQueueRef = doc(
-      db,
-      'queues',
-      'SWDS'
-    );
+    // Listen independently to every staff member's public queue.
+    // New queue structure:
+    // queues/SWDS_{staffUid}
+    //
+    // Each staff member has their own:
+    // - nowServing
+    // - tickets
+    // - queueDate
+    // - queueHour
+    //
+    // No staff member's queue is used as another staff member's queue.
+    const unsubscribeStaffQueues = SWDS_STAFF.map((staff) => {
+      const queueDocumentId = getStaffQueueDocumentId(staff.id);
 
-    const unsubscribePublicQueue = onSnapshot(
-      publicQueueRef,
-      (snapshot) => {
-        if (snapshot.exists()) {
-          setPublicQueue(snapshot.data());
-        } else {
-          setPublicQueue(null);
+      const publicQueueRef = doc(
+        db,
+        'queues',
+        queueDocumentId
+      );
+
+      return onSnapshot(
+        publicQueueRef,
+        (snapshot) => {
+          const queueData = snapshot.exists()
+            ? {
+                ...snapshot.data(),
+                id: snapshot.id,
+                staffId: staff.id,
+                staffName: staff.name,
+                staffEmail: staff.email
+              }
+            : null;
+
+          setPublicQueues((previous) => ({
+            ...previous,
+            [staff.id]: queueData
+          }));
+
+          setLoadedStaffQueues((previous) => {
+            const updated = new Set(previous);
+            updated.add(staff.id);
+
+            if (updated.size >= SWDS_STAFF.length) {
+              setPublicQueueLoading(false);
+            }
+
+            return updated;
+          });
+
+          setPublicQueueError('');
+        },
+        (error) => {
+          console.error(
+            `SWDS Public Queue Monitor Error (${staff.name}):`,
+            error
+          );
+
+          setPublicQueueError(
+            `Unable to load one or more staff queues: ${
+              error?.message || 'Unknown Firestore error'
+            }`
+          );
+
+          // Mark this queue as loaded even when it fails,
+          // so the monitor does not remain in loading state forever.
+          setLoadedStaffQueues((previous) => {
+            const updated = new Set(previous);
+            updated.add(staff.id);
+
+            if (updated.size >= SWDS_STAFF.length) {
+              setPublicQueueLoading(false);
+            }
+
+            return updated;
+          });
         }
-
-        setPublicQueueError('');
-        setPublicQueueLoading(false);
-      },
-      (error) => {
-        console.error(
-          'SWDS Public Queue Monitor Error:',
-          error
-        );
-
-        setPublicQueueError(
-          `Unable to load the public SWDS queue: ${
-            error?.message || 'Unknown Firestore error'
-          }`
-        );
-
-        setPublicQueueLoading(false);
-      }
-    );
+      );
+    });
 
     return () => {
       unsubscribeAppointments();
       unsubscribeServiceTasks();
-      unsubscribePublicQueue();
+
+      unsubscribeStaffQueues.forEach((unsubscribe) => {
+        unsubscribe();
+      });
     };
   }, []);
 
+  // Wait until appointments, service tasks, and all individual
+  // staff queue listeners have completed their initial load.
   const queueLoading =
     appointmentsLoading ||
     serviceTasksLoading ||
-    publicQueueLoading;
+    publicQueueLoading ||
+    !allStaffQueuesLoaded;
 
   const queueError =
     appointmentsError ||
     serviceTasksError ||
     publicQueueError;
 
-  // The public queue is valid for the current Philippine date.
+  // The selected staff queue is valid for the current Philippine date.
   // queueHour is metadata and must not hide already allocated tickets.
   const hasPublicTicketsArray = Array.isArray(
-    publicQueue?.tickets
+    selectedPublicQueue?.tickets
   );
 
   const publicQueueIsCurrentHour =
-    publicQueue?.queueDate === currentDateTime.date;
+    selectedPublicQueue?.queueDate === currentDateTime.date;
 
-  // Only read tickets from today's public SWDS queue.
+  // Only read tickets from the selected staff member's queue.
   const allPublicTickets =
     hasPublicTicketsArray && publicQueueIsCurrentHour
-      ? publicQueue.tickets
+      ? selectedPublicQueue.tickets
           .map(normalizePublicTicket)
           .filter(
             (ticket) =>
               ticket &&
               normalizeQueueNumber(ticket.queueNumber) !== ''
           )
+          .map((ticket) => ({
+            ...ticket,
+            queueStaffId: selectedStaff.id
+          }))
       : [];
+
+  // Also collect all staff tickets for the staff navigation counts.
+  // Each ticket is tagged with the staff UID of its source document.
+  const allStaffPublicTickets = SWDS_STAFF.flatMap((staff) => {
+    const staffQueue = publicQueues[staff.id];
+
+    if (
+      !staffQueue ||
+      staffQueue.queueDate !== currentDateTime.date ||
+      !Array.isArray(staffQueue.tickets)
+    ) {
+      return [];
+    }
+
+    return staffQueue.tickets
+      .map(normalizePublicTicket)
+      .filter(
+        (ticket) =>
+          ticket &&
+          normalizeQueueNumber(ticket.queueNumber) !== ''
+      )
+      .map((ticket) => ({
+        ...ticket,
+        queueStaffId: staff.id
+      }));
+  });
 
   // Match a public ticket to its appointment.
   const findAppointmentForTicket = (ticket) => {
@@ -771,6 +889,7 @@ function SWDSQueueMonitor() {
         serviceTask?.staffId ||
         appointment?.assignedStaffId ||
         appointment?.staffId ||
+        ticket.queueStaffId ||
         '',
 
       assignedStaffName:
@@ -807,6 +926,10 @@ function SWDSQueueMonitor() {
         ticket.queueNumber
       ),
 
+      queueStaffId:
+        ticket.queueStaffId ||
+        selectedStaff.id,
+
       isPriority:
         typeof ticket.isPriority === 'boolean'
           ? ticket.isPriority
@@ -833,22 +956,25 @@ function SWDSQueueMonitor() {
       );
     });
 
-  // Enrich all public tickets with their individual service assignments.
+  // Enrich public tickets from the selected staff queue.
   const enrichedPublicTickets = allPublicTickets.map(
     enrichTicket
   );
 
-  // Only show tickets assigned to the selected staff member.
+  // The selected staff queue document is authoritative.
+  // Do not require embedded staff metadata because the source
+  // document itself already identifies the assigned staff member.
   const publicTickets = enrichedPublicTickets.filter(
     (ticket) =>
-      belongsToStaff(ticket, selectedStaff)
+      ticket.queueStaffId === selectedStaff.id
   );
 
-  // Read the authoritative nowServing value from queues/SWDS.
+  // Read the authoritative nowServing value from the selected
+  // staff member's individual queue document.
   const publicNowServing =
     publicQueueIsCurrentHour
       ? normalizeQueueNumber(
-          publicQueue?.nowServing || ''
+          selectedPublicQueue?.nowServing || ''
         )
       : '';
 
@@ -867,15 +993,22 @@ function SWDSQueueMonitor() {
   const publicServingAppointment = publicServingTicket
     ? eligibleCurrentHourAppointments.find(
         (appointment) =>
+          (
+            publicServingTicket.appointmentId &&
+            appointment.id === publicServingTicket.appointmentId
+          ) ||
+          (
+            publicServingTicket.id &&
+            appointment.id === publicServingTicket.id
+          ) ||
           normalizeQueueNumber(appointment.queueNumber) ===
             publicNowServing
       ) ||
       findAppointmentForTicket(publicServingTicket)
     : null;
 
-  // queues/SWDS.nowServing remains the office-wide authority.
-  // A staff tab only displays it when the serving ticket belongs
-  // to the currently selected staff member.
+  // Each staff member has an independent nowServing value.
+  // The selected staff tab only displays its own serving ticket.
   const currentServing = publicServingTicket
     ? {
         ...(publicServingAppointment || {}),
@@ -915,7 +1048,7 @@ function SWDSQueueMonitor() {
     currentServing?.queueNumber || ''
   );
 
-  // Only public tickets assigned to this staff member can become
+  // Only public tickets from this staff member's queue can become
   // waiting queue entries.
   const publicWaiting = publicTickets
     .filter((ticket) => {
@@ -1052,7 +1185,7 @@ function SWDSQueueMonitor() {
         {SWDS_STAFF.map((staff, index) => {
           const isActive = selectedStaffId === staff.id;
 
-          const staffTicketCount = enrichedPublicTickets.filter(
+          const staffTicketCount = allStaffPublicTickets.filter(
             (ticket) => belongsToStaff(ticket, staff)
           ).length;
 
@@ -1407,6 +1540,7 @@ export default function Dashboard() {
             opacity: 0;
             transform: translateX(80px);
           }
+
           100% {
             opacity: 1;
             transform: translateX(0);
